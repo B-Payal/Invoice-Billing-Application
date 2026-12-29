@@ -54,12 +54,7 @@ export function InvoicePreview({ invoice }: InvoicePreviewProps) {
     .filter(Boolean)
     .join(", ");
 
-  const fullFirmAddress = [
-    invoice.businessAddress,
-    `${invoice.businessState} (${invoice.businessStateCode})`,
-  ]
-    .filter(Boolean)
-    .join(", ");
+  const fullFirmAddress = invoice.businessAddress;
 
   return (
     <div className="print-sheet relative mx-auto w-full max-w-[210mm] border-[1.5px] border-black bg-white font-sans text-black">
