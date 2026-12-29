@@ -1,0 +1,19 @@
+node_modules/
+dist/
+frontend/node_modules/
+frontend/dist/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+frontend/.env
+frontend/.env.local
+
+# Generated Prisma files
+/generated/prisma
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
