@@ -1,6 +1,7 @@
 import type {
   ApiPaginatedResponse,
   ApiSuccessResponse,
+  BillingMode,
   CreateInvoicePayload,
   Invoice,
   InvoiceStatus,
@@ -14,6 +15,7 @@ export interface InvoiceListParams {
   limit?: number;
   search?: string;
   businessId?: string;
+  billingMode?: BillingMode;
   status?: InvoiceStatus;
   fromDate?: string;
   toDate?: string;
@@ -81,19 +83,21 @@ export async function deleteDraftInvoice(id: string) {
 
 export async function downloadInvoicePdf(
   id: string,
-  invoiceNumber?: string | null
+  invoiceNumber?: string | null,
+  billingMode: BillingMode = "WITH_GST"
 ) {
   const response = await apiClient.get<Blob>(`/invoices/${id}/pdf`, {
     responseType: "blob",
   });
   const blobUrl = URL.createObjectURL(response.data);
+  const prefix = billingMode === "WITH_GST" ? "invoice" : "receipt";
   const safeName = (invoiceNumber || `draft-${id}`).replace(
     /[^a-zA-Z0-9_-]/g,
     "_"
   );
   const link = document.createElement("a");
   link.href = blobUrl;
-  link.download = `invoice-${safeName}.pdf`;
+  link.download = `${prefix}-${safeName}.pdf`;
   document.body.appendChild(link);
   link.click();
   link.remove();

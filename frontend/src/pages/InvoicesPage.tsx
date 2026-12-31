@@ -7,7 +7,12 @@ import { Button } from "../components/ui/Button";
 import { Pagination } from "../components/ui/Pagination";
 import { Table, type TableColumn } from "../components/ui/Table";
 import { useFirm } from "../context/FirmContext";
-import type { InvoiceStatus, InvoiceSummary, PaginationMeta } from "../types";
+import type {
+  BillingMode,
+  InvoiceStatus,
+  InvoiceSummary,
+  PaginationMeta,
+} from "../types";
 import { formatIndianCurrency } from "../utils/invoiceCalculator";
 
 const defaultMeta: PaginationMeta = {
@@ -28,6 +33,7 @@ export function InvoicesPage() {
 
   const [invoices, setInvoices] = useState<InvoiceSummary[]>([]);
   const [meta, setMeta] = useState<PaginationMeta>(defaultMeta);
+  const [modeFilter, setModeFilter] = useState<"" | BillingMode>("");
   const [status, setStatus] = useState<"" | InvoiceStatus>("");
   const [search, setSearch] = useState("");
   const [fromDate, setFromDate] = useState("");
@@ -46,6 +52,7 @@ export function InvoicesPage() {
         page,
         limit: 10,
         businessId: activeFirmId || undefined,
+        billingMode: modeFilter || undefined,
         status: status || undefined,
         search: search.trim() || undefined,
         fromDate: fromDate || undefined,
@@ -58,7 +65,16 @@ export function InvoicesPage() {
     } finally {
       setLoading(false);
     }
-  }, [page, activeFirmId, status, search, fromDate, toDate, loadingFirms]);
+  }, [
+    page,
+    activeFirmId,
+    modeFilter,
+    status,
+    search,
+    fromDate,
+    toDate,
+    loadingFirms,
+  ]);
 
   useEffect(() => {
     void loadInvoices();
@@ -68,7 +84,7 @@ export function InvoicesPage() {
     setDownloadingId(inv.id);
     setError(null);
     try {
-      await downloadInvoicePdf(inv.id, inv.invoiceNumber);
+      await downloadInvoicePdf(inv.id, inv.invoiceNumber, inv.billingMode);
     } catch (err) {
       setError(extractApiError(err).message);
     } finally {
@@ -79,14 +95,29 @@ export function InvoicesPage() {
   const columns: TableColumn<InvoiceSummary>[] = [
     {
       key: "number",
-      header: "Invoice #",
+      header: "Serial #",
       render: (row) => (
         <Link
           to={`/invoices/${row.id}`}
           className="font-mono text-xs font-semibold text-emerald-950 underline hover:text-emerald-800"
         >
-          {row.invoiceNumber ?? "DRAFT (Unnumbered)"}
+          {row.invoiceNumber ?? "DRAFT"}
         </Link>
+      ),
+    },
+    {
+      key: "mode",
+      header: "Mode",
+      render: (row) => (
+        <span
+          className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${
+            row.billingMode === "WITH_GST"
+              ? "bg-emerald-100 text-emerald-900"
+              : "bg-green-50 text-green-800 ring-1 ring-green-200"
+          }`}
+        >
+          {row.billingMode === "WITH_GST" ? "With GST" : "Without GST"}
+        </span>
       ),
     },
     {
@@ -94,12 +125,16 @@ export function InvoicesPage() {
       header: "Customer",
       render: (row) => (
         <div>
-          <p className="font-medium text-emerald-950">{row.clientName ?? "—"}</p>
-          {row.clientGstin && (
+          <p className="font-medium text-emerald-950">
+            {row.clientName ?? "—"}
+          </p>
+          {row.billingMode === "WITH_GST" && row.clientGstin ? (
             <p className="font-mono text-[11px] text-emerald-700">
               {row.clientGstin}
             </p>
-          )}
+          ) : row.clientPhone ? (
+            <p className="text-[11px] text-emerald-700">{row.clientPhone}</p>
+          ) : null}
         </div>
       ),
     },
@@ -172,16 +207,45 @@ export function InvoicesPage() {
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div>
-          <h1 className="text-2xl font-bold text-emerald-950">Invoice History</h1>
+          <h1 className="text-2xl font-bold text-emerald-950">
+            Invoice &amp; Receipt History
+          </h1>
           <p className="mt-1 text-sm text-emerald-700">
             {activeFirm
-              ? `Invoices for ${activeFirm.legalName} (${activeFirm.gstin}).`
-              : "Separated invoice records by business firm."}
+              ? `Records for ${activeFirm.legalName} (${activeFirm.gstin}).`
+              : "Separated GST invoices and non-GST receipts by firm."}
           </p>
         </div>
         <Link to="/invoices/new">
-          <Button>+ New Invoice</Button>
+          <Button>+ New Invoice / Receipt</Button>
         </Link>
+      </div>
+
+      {/* Mode Tabs to separate GST invoices and non-GST receipts */}
+      <div className="inline-flex rounded-lg border border-emerald-200 bg-white p-1 text-sm">
+        {(
+          [
+            { value: "", label: "All Records" },
+            { value: "WITH_GST", label: "GST Invoices (With GST)" },
+            { value: "WITHOUT_GST", label: "Normal Receipts (Without GST)" },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.label}
+            type="button"
+            onClick={() => {
+              setModeFilter(tab.value);
+              setPage(1);
+            }}
+            className={`rounded-md px-3 py-1.5 font-medium transition cursor-pointer ${
+              modeFilter === tab.value
+                ? "bg-emerald-700 text-white"
+                : "text-emerald-800 hover:bg-emerald-50"
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
 
       {/* Filters */}
@@ -216,7 +280,7 @@ export function InvoicesPage() {
               setSearch(e.target.value);
               setPage(1);
             }}
-            placeholder="Invoice # or customer..."
+            placeholder="Serial #, customer, phone..."
             className="block w-full rounded-md border border-emerald-200 bg-white px-3 py-2 text-sm focus:border-emerald-600 focus:outline-none"
           />
         </div>
@@ -254,7 +318,9 @@ export function InvoicesPage() {
         </div>
 
         <div className="space-y-1">
-          <label className="text-xs font-medium text-emerald-700">To Date</label>
+          <label className="text-xs font-medium text-emerald-700">
+            To Date
+          </label>
           <input
             type="date"
             value={toDate}
@@ -278,7 +344,7 @@ export function InvoicesPage() {
         rows={invoices}
         rowKey={(row) => row.id}
         loading={loading || loadingFirms}
-        emptyMessage="No invoices match the current filters."
+        emptyMessage="No records match the current filters."
         footer={<Pagination meta={meta} onPageChange={setPage} />}
       />
     </div>

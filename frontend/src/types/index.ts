@@ -147,6 +147,7 @@ export interface ClientPayload {
 }
 
 export type InvoiceStatus = "DRAFT" | "FINALIZED" | "CANCELLED";
+export type BillingMode = "WITH_GST" | "WITHOUT_GST";
 
 export interface InvoiceItem {
   id: string;
@@ -169,6 +170,7 @@ export interface InvoiceItem {
 
 export interface InvoiceSummary {
   id: string;
+  billingMode: BillingMode;
   invoiceNumber: string | null;
   invoiceDate: string;
   status: InvoiceStatus;
@@ -178,12 +180,18 @@ export interface InvoiceSummary {
   businessGstin: string;
   clientId: string | null;
   clientName: string | null;
+  clientPhone: string | null;
   clientGstin: string | null;
   subtotal: string;
   totalCgst: string;
   totalSgst: string;
   totalIgst: string;
   totalTax: string;
+  hasDiscount: boolean;
+  discountLabel: string | null;
+  discountAmount: string;
+  includeWarranty: boolean;
+  warrantyText: string | null;
   totalAmount: string;
   amountInWords: string;
   finalizedAt: string | null;
@@ -230,6 +238,7 @@ export interface InvoiceItemPayload {
 
 export interface CreateInvoicePayload {
   businessId: string;
+  billingMode: BillingMode;
   invoiceNumber?: string | null;
   invoiceDate: string;
   status: "DRAFT" | "FINALIZED";
@@ -241,6 +250,11 @@ export interface CreateInvoicePayload {
   clientGstin?: string | null;
   clientState?: string | null;
   clientStateCode?: string | null;
+  includeWarranty?: boolean;
+  warrantyText?: string | null;
+  hasDiscount?: boolean;
+  discountLabel?: string | null;
+  discountAmount?: string;
   notes?: string | null;
   items: InvoiceItemPayload[];
 }
@@ -256,6 +270,11 @@ export interface UpdateInvoicePayload {
   clientGstin?: string | null;
   clientState?: string | null;
   clientStateCode?: string | null;
+  includeWarranty?: boolean;
+  warrantyText?: string | null;
+  hasDiscount?: boolean;
+  discountLabel?: string | null;
+  discountAmount?: string;
   notes?: string | null;
   items?: InvoiceItemPayload[];
 }
@@ -285,6 +304,7 @@ export interface DashboardSummary {
   monthlySummary: MonthlySummaryItem[];
   recentInvoices: Array<{
     id: string;
+    billingMode: BillingMode;
     invoiceNumber: string | null;
     invoiceDate: string;
     status: InvoiceStatus;

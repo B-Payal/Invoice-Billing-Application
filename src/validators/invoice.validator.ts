@@ -1,4 +1,4 @@
-import { InvoiceStatus } from "@prisma/client";
+import { BillingMode, InvoiceStatus } from "@prisma/client";
 import { z } from "zod";
 import {
   emailSchema,
@@ -12,8 +12,31 @@ import {
   stateCodeSchema,
 } from "./common.validator.js";
 
+const DECIMAL_2_REGEX = /^\d+(\.\d{1,2})?$/;
 const DECIMAL_3_REGEX = /^\d+(\.\d{1,3})?$/;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+const nonNegativeMoneySchema = z.preprocess(
+  (val) =>
+    val === undefined || val === null || val === ""
+      ? undefined
+      : typeof val === "number"
+        ? String(val)
+        : typeof val === "string"
+          ? val.trim()
+          : val,
+  z
+    .string()
+    .regex(
+      DECIMAL_2_REGEX,
+      "Must be a valid non-negative amount with at most 2 decimal places"
+    )
+    .refine(
+      (val) => Number(val) <= 9999999999.99,
+      "Value exceeds maximum allowed amount"
+    )
+    .optional()
+);
 
 const positiveQuantitySchema = z.preprocess(
   (val) =>
@@ -53,8 +76,8 @@ const invoiceNumberSchema = optionalNullableValidated(
   z
     .string()
     .trim()
-    .min(1, "Invoice number cannot be blank")
-    .max(50, "Invoice number must be at most 50 characters")
+    .min(1, "Serial number cannot be blank")
+    .max(50, "Serial number must be at most 50 characters")
 );
 
 export const invoiceItemInputSchema = z.object({
@@ -64,8 +87,8 @@ export const invoiceItemInputSchema = z.object({
   productName: z
     .string()
     .trim()
-    .min(1, "Item name is required")
-    .max(160, "Item name must be at most 160 characters"),
+    .min(1, "Item description is required")
+    .max(160, "Item description must be at most 160 characters"),
   description: optionalNullableString(500),
   hsnCode: optionalNullableString(20),
   unit: z.string().trim().min(1, "Unit is required").max(30).default("piece"),
@@ -86,18 +109,31 @@ const invoiceClientFields = {
   clientStateCode: optionalNullableValidated(stateCodeSchema),
 };
 
+const receiptOptionFields = {
+  includeWarranty: z.boolean().optional(),
+  warrantyText: optionalNullableString(200),
+  hasDiscount: z.boolean().optional(),
+  discountLabel: optionalNullableString(120),
+  discountAmount: nonNegativeMoneySchema,
+};
+
 export const createInvoiceSchema = z
   .object({
-    businessId: z.string().trim().regex(ID_REGEX, "Invalid business identifier"),
+    businessId: z
+      .string()
+      .trim()
+      .regex(ID_REGEX, "Invalid business identifier"),
+    billingMode: z.enum(BillingMode).default("WITH_GST"),
     invoiceNumber: invoiceNumberSchema,
     invoiceDate: invoiceDateSchema,
     status: z.enum(["DRAFT", "FINALIZED"]).default("DRAFT"),
     ...invoiceClientFields,
+    ...receiptOptionFields,
     notes: optionalNullableString(1000),
     items: z
       .array(invoiceItemInputSchema)
       .min(1, "At least one item is required")
-      .max(100, "Maximum 100 items allowed per invoice"),
+      .max(100, "Maximum 100 items allowed per document"),
   })
   .superRefine((data, ctx) => {
     if (data.status === "FINALIZED") {
@@ -105,14 +141,30 @@ export const createInvoiceSchema = z
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["invoiceNumber"],
-          message: "Invoice number is required to finalize an invoice",
+          message:
+            data.billingMode === "WITH_GST"
+              ? "Invoice serial number is required to finalize"
+              : "Receipt number is required to finalize",
         });
       }
       if (!data.clientId && !data.clientName) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["clientName"],
-          message: "Customer name is required to finalize an invoice",
+          message: "Customer name is required to finalize",
+        });
+      }
+    }
+
+    if (data.billingMode === "WITHOUT_GST" && data.hasDiscount) {
+      if (
+        data.discountAmount === undefined ||
+        Number(data.discountAmount) <= 0
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["discountAmount"],
+          message: "Enter a discount amount greater than zero",
         });
       }
     }
@@ -123,11 +175,12 @@ export const updateInvoiceSchema = z
     invoiceNumber: invoiceNumberSchema,
     invoiceDate: invoiceDateSchema.optional(),
     ...invoiceClientFields,
+    ...receiptOptionFields,
     notes: optionalNullableString(1000),
     items: z
       .array(invoiceItemInputSchema)
       .min(1, "At least one item is required")
-      .max(100, "Maximum 100 items allowed per invoice")
+      .max(100, "Maximum 100 items allowed per document")
       .optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
@@ -155,6 +208,7 @@ export const listInvoicesQuerySchema = paginationQuerySchema.extend({
     .trim()
     .regex(ID_REGEX, "Invalid business identifier")
     .optional(),
+  billingMode: z.enum(BillingMode).optional(),
   status: z.enum(InvoiceStatus).optional(),
   fromDate: z
     .string()

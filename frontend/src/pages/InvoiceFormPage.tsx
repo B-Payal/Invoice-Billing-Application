@@ -16,13 +16,17 @@ import { Modal } from "../components/ui/Modal";
 import { SearchableSelect } from "../components/ui/SearchableSelect";
 import { Spinner } from "../components/ui/Spinner";
 import { useFirm } from "../context/FirmContext";
-import type { Client, ClientPayload, Product } from "../types";
+import type { BillingMode, Client, ClientPayload, Product } from "../types";
 import { amountToIndianWords } from "../utils/amountInWords";
 import {
   calculateInvoiceItem,
   calculateInvoiceTotals,
+  calculateReceiptItem,
+  calculateReceiptTotals,
   formatIndianCurrency,
 } from "../utils/invoiceCalculator";
+
+const DEFAULT_WARRANTY_TEXT = "Pump + Motor — 2 Years";
 
 interface DraftLineItem {
   key: string;
@@ -80,11 +84,12 @@ export function InvoiceFormPage() {
   const [clients, setClients] = useState<Client[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
 
+  const [billingMode, setBillingMode] = useState<BillingMode>("WITH_GST");
   const [businessId, setBusinessId] = useState("");
   const [invoiceNumber, setInvoiceNumber] = useState("");
   const [invoiceDate, setInvoiceDate] = useState(todayDateInput());
 
-  // Customer state (supports saved customer, quick-create, or manual entry)
+  // Customer state (saved selection, quick-create, or manual entry)
   const [selectedClientId, setSelectedClientId] = useState("");
   const [clientName, setClientName] = useState("");
   const [clientPhone, setClientPhone] = useState("");
@@ -93,6 +98,13 @@ export function InvoiceFormPage() {
   const [clientGstin, setClientGstin] = useState("");
   const [clientState, setClientState] = useState("");
   const [clientStateCode, setClientStateCode] = useState("");
+
+  // Non-GST receipt options (Warranty & Discount)
+  const [includeWarranty, setIncludeWarranty] = useState(false);
+  const [warrantyText, setWarrantyText] = useState(DEFAULT_WARRANTY_TEXT);
+  const [hasDiscount, setHasDiscount] = useState(false);
+  const [discountLabel, setDiscountLabel] = useState("");
+  const [discountAmount, setDiscountAmount] = useState("");
 
   const [items, setItems] = useState<DraftLineItem[]>([emptyItem()]);
   const [notes, setNotes] = useState("");
@@ -115,14 +127,16 @@ export function InvoiceFormPage() {
   >({});
   const [savingCustomer, setSavingCustomer] = useState(false);
 
-  // Sync default firm for new invoice creation
+  const isGst = billingMode === "WITH_GST";
+
+  // Sync default firm for new creation
   useEffect(() => {
     if (!isEditing && !businessId && activeFirmId) {
       setBusinessId(activeFirmId);
     }
   }, [isEditing, businessId, activeFirmId]);
 
-  // Load saved customers, products, and (if editing) existing draft invoice
+  // Load saved customers, products, and (if editing) existing draft
   useEffect(() => {
     let active = true;
 
@@ -145,12 +159,16 @@ export function InvoiceFormPage() {
 
           if (inv.status !== "DRAFT") {
             setError(
-              `This invoice is ${inv.status} and cannot be edited. Redirecting to view...`
+              `This record is ${inv.status} and cannot be edited. Redirecting to view...`
             );
-            setTimeout(() => navigate(`/invoices/${inv.id}`, { replace: true }), 1200);
+            setTimeout(
+              () => navigate(`/invoices/${inv.id}`, { replace: true }),
+              1200
+            );
             return;
           }
 
+          setBillingMode(inv.billingMode);
           setBusinessId(inv.businessId);
           setActiveFirmId(inv.businessId);
           setInvoiceNumber(inv.invoiceNumber ?? "");
@@ -163,6 +181,15 @@ export function InvoiceFormPage() {
           setClientGstin(inv.clientGstin ?? "");
           setClientState(inv.clientState ?? "");
           setClientStateCode(inv.clientStateCode ?? "");
+          setIncludeWarranty(Boolean(inv.includeWarranty));
+          setWarrantyText(inv.warrantyText || DEFAULT_WARRANTY_TEXT);
+          setHasDiscount(Boolean(inv.hasDiscount));
+          setDiscountLabel(inv.discountLabel ?? "");
+          setDiscountAmount(
+            inv.hasDiscount && Number(inv.discountAmount) > 0
+              ? Number(inv.discountAmount).toString()
+              : ""
+          );
           setNotes(inv.notes ?? "");
           setItems(
             inv.items.length > 0
@@ -217,12 +244,12 @@ export function InvoiceFormPage() {
         label: p.name,
         sublabel: [
           `₹${Number(p.basePrice).toFixed(2)}/${p.unit}`,
-          p.hsnCode ? `HSN: ${p.hsnCode}` : null,
+          isGst && p.hsnCode ? `HSN: ${p.hsnCode}` : null,
         ]
           .filter(Boolean)
           .join(" • "),
       })),
-    [products]
+    [products, isGst]
   );
 
   function handleSelectClient(clientId: string) {
@@ -293,17 +320,25 @@ export function InvoiceFormPage() {
     );
   }
 
-  // Live exact BigInt calculations (matches backend 100%)
-  const liveTotals = useMemo(
-    () =>
-      calculateInvoiceTotals(
-        items.map((item) => ({
-          quantity: item.quantity || "0",
-          unitPrice: item.unitPrice || "0",
-        }))
-      ),
-    [items]
-  );
+  // Live exact BigInt calculations matching backend 100%
+  const liveTotals = useMemo(() => {
+    const calcInput = items.map((item) => ({
+      quantity: item.quantity || "0",
+      unitPrice: item.unitPrice || "0",
+    }));
+
+    if (billingMode === "WITHOUT_GST") {
+      return calculateReceiptTotals(calcInput, {
+        hasDiscount,
+        discountAmount: hasDiscount ? discountAmount || "0" : "0",
+      });
+    }
+
+    return {
+      ...calculateInvoiceTotals(calcInput),
+      discountAmount: "0.00",
+    };
+  }, [items, billingMode, hasDiscount, discountAmount]);
 
   const liveAmountInWords = useMemo(
     () => amountToIndianWords(liveTotals.totalAmount),
@@ -356,12 +391,36 @@ export function InvoiceFormPage() {
       return;
     }
 
+    if (!isGst && hasDiscount) {
+      const discVal = Number(discountAmount);
+      if (!discountAmount.trim() || Number.isNaN(discVal) || discVal <= 0) {
+        setFieldErrors({
+          discountAmount: "Enter a discount amount greater than zero.",
+        });
+        setError("Please enter a valid discount amount or disable discount.");
+        return;
+      }
+      if (discVal > Number(liveTotals.subtotal)) {
+        setFieldErrors({
+          discountAmount: "Discount cannot exceed subtotal.",
+        });
+        setError("Discount amount cannot exceed the receipt subtotal.");
+        return;
+      }
+    }
+
     if (mode === "FINALIZED") {
       if (!invoiceNumber.trim()) {
         setFieldErrors({
-          invoiceNumber: "Invoice number is required to finalize.",
+          invoiceNumber: isGst
+            ? "Invoice serial number is required to finalize."
+            : "Receipt number is required to finalize.",
         });
-        setError("Please enter an invoice serial number before finalizing.");
+        setError(
+          isGst
+            ? "Please enter an invoice serial number before finalizing."
+            : "Please enter a receipt number before finalizing."
+        );
         return;
       }
       if (!clientName.trim()) {
@@ -371,8 +430,9 @@ export function InvoiceFormPage() {
         setError("Please select or enter customer details before finalizing.");
         return;
       }
+      const noun = isGst ? "invoice" : "receipt";
       const confirmed = window.confirm(
-        `Finalize invoice "${invoiceNumber.trim()}" for ${selectedFirm?.name ?? "selected firm"}? Finalized invoices cannot be edited or deleted.`
+        `Finalize this ${noun} "${invoiceNumber.trim()}"? Finalized records cannot be edited or deleted.`
       );
       if (!confirmed) return;
     }
@@ -381,11 +441,38 @@ export function InvoiceFormPage() {
       productId: item.productId || null,
       productName: item.productName.trim(),
       description: item.description.trim() || null,
-      hsnCode: item.hsnCode.trim() || null,
+      hsnCode: isGst ? item.hsnCode.trim() || null : null,
       unit: item.unit.trim() || "piece",
       quantity: item.quantity.trim(),
       unitPrice: item.unitPrice.trim(),
     }));
+
+    const sharedClientFields = {
+      clientId: selectedClientId || null,
+      clientName: clientName.trim() || null,
+      clientPhone: clientPhone.trim() || null,
+      clientEmail: isGst ? clientEmail.trim() || null : null,
+      clientAddress: clientAddress.trim() || null,
+      clientGstin: isGst ? clientGstin.trim() || null : null,
+      clientState: isGst ? clientState.trim() || null : null,
+      clientStateCode: isGst ? clientStateCode.trim() || null : null,
+    };
+
+    const receiptOptions = !isGst
+      ? {
+          includeWarranty,
+          warrantyText: includeWarranty
+            ? warrantyText.trim() || DEFAULT_WARRANTY_TEXT
+            : null,
+          hasDiscount,
+          discountLabel: hasDiscount ? discountLabel.trim() || null : null,
+          discountAmount: hasDiscount ? discountAmount.trim() : "0",
+        }
+      : {
+          includeWarranty: false,
+          hasDiscount: false,
+          discountAmount: "0",
+        };
 
     setSavingMode(mode);
     try {
@@ -393,21 +480,15 @@ export function InvoiceFormPage() {
         await updateInvoice(id, {
           invoiceNumber: invoiceNumber.trim() || null,
           invoiceDate,
-          clientId: selectedClientId || null,
-          clientName: clientName.trim() || null,
-          clientPhone: clientPhone.trim() || null,
-          clientEmail: clientEmail.trim() || null,
-          clientAddress: clientAddress.trim() || null,
-          clientGstin: clientGstin.trim() || null,
-          clientState: clientState.trim() || null,
-          clientStateCode: clientStateCode.trim() || null,
+          ...sharedClientFields,
+          ...receiptOptions,
           notes: notes.trim() || null,
           items: payloadItems,
         });
 
         if (mode === "FINALIZED") {
           const finalized = await finalizeInvoice(id, {
-            invoiceNumber: invoiceNumber.trim(),
+            invoiceNumber: invoiceNumber.trim() || null,
             invoiceDate,
           });
           navigate(`/invoices/${finalized.id}`, { replace: true });
@@ -420,17 +501,12 @@ export function InvoiceFormPage() {
 
       const created = await createInvoice({
         businessId,
+        billingMode,
         invoiceNumber: invoiceNumber.trim() || null,
         invoiceDate,
         status: mode,
-        clientId: selectedClientId || null,
-        clientName: clientName.trim() || null,
-        clientPhone: clientPhone.trim() || null,
-        clientEmail: clientEmail.trim() || null,
-        clientAddress: clientAddress.trim() || null,
-        clientGstin: clientGstin.trim() || null,
-        clientState: clientState.trim() || null,
-        clientStateCode: clientStateCode.trim() || null,
+        ...sharedClientFields,
+        ...receiptOptions,
         notes: notes.trim() || null,
         items: payloadItems,
       });
@@ -446,19 +522,21 @@ export function InvoiceFormPage() {
   }
 
   if (loadingInit) {
-    return <Spinner label="Loading invoice editor..." />;
+    return <Spinner label="Loading editor..." />;
   }
 
   if (businesses.length === 0) {
     return (
       <div className="space-y-4">
-        <h1 className="text-2xl font-bold text-emerald-950">New Invoice</h1>
+        <h1 className="text-2xl font-bold text-emerald-950">
+          New Invoice / Receipt
+        </h1>
         <Alert variant="info" title="No Business Firm Found">
           Please create at least one business firm under{" "}
           <Link to="/businesses" className="font-semibold underline">
             Businesses
           </Link>{" "}
-          before generating an invoice.
+          before creating invoices or receipts.
         </Alert>
       </div>
     );
@@ -469,11 +547,18 @@ export function InvoiceFormPage() {
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div>
           <h1 className="text-2xl font-bold text-emerald-950">
-            {isEditing ? "Edit Draft Invoice" : "Generate New Invoice"}
+            {isEditing
+              ? isGst
+                ? "Edit Draft Tax Invoice"
+                : "Edit Draft Receipt"
+              : isGst
+                ? "Generate Tax Invoice (With GST)"
+                : "Generate Normal Receipt (Without GST)"}
           </h1>
           <p className="mt-1 text-sm text-emerald-700">
-            Automatic 18% GST calculation (CGST 9% + SGST 9%) and Indian amount
-            in words.
+            {isGst
+              ? "Automatic 18% GST calculation (CGST 9% + SGST 9%) and Indian amount in words."
+              : "Ahlawat Cooler Factory receipt format with optional warranty and discount."}
           </p>
         </div>
         <Link to="/invoices">
@@ -487,10 +572,52 @@ export function InvoiceFormPage() {
         </Alert>
       )}
 
-      {/* Invoice Header & Firm Selection */}
+      {/* Step 0: Billing Mode Selection */}
+      <section className="rounded-lg border border-emerald-200 bg-white p-5">
+        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-emerald-700">
+          1. Select Billing Mode
+        </h2>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            disabled={isEditing}
+            onClick={() => setBillingMode("WITH_GST")}
+            className={`rounded-lg border-2 p-4 text-left transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-70 ${
+              isGst
+                ? "border-emerald-700 bg-emerald-50"
+                : "border-emerald-200 bg-white hover:border-emerald-400"
+            }`}
+          >
+            <p className="text-sm font-bold text-emerald-950">With GST</p>
+            <p className="mt-1 text-xs text-emerald-700">
+              Official Tax Invoice format • CGST 9% + SGST 9% (18%) • HSN &amp;
+              Party GSTIN • Amount in words
+            </p>
+          </button>
+
+          <button
+            type="button"
+            disabled={isEditing}
+            onClick={() => setBillingMode("WITHOUT_GST")}
+            className={`rounded-lg border-2 p-4 text-left transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-70 ${
+              !isGst
+                ? "border-emerald-700 bg-emerald-50"
+                : "border-emerald-200 bg-white hover:border-emerald-400"
+            }`}
+          >
+            <p className="text-sm font-bold text-emerald-950">Without GST</p>
+            <p className="mt-1 text-xs text-emerald-700">
+              Normal Receipt format (AHLAWAT COOLER FACTORY) • No tax • Optional
+              2-Year Warranty &amp; Discount
+            </p>
+          </button>
+        </div>
+      </section>
+
+      {/* Firm & Serial / Date */}
       <section className="rounded-lg border border-emerald-200 bg-white p-5">
         <h2 className="mb-4 text-sm font-semibold uppercase tracking-wide text-emerald-700">
-          1. Firm &amp; Invoice Details
+          2. {isGst ? "Firm & Invoice Details" : "Firm & Receipt Details"}
         </h2>
         <div className="grid gap-4 sm:grid-cols-3">
           <div className="space-y-1">
@@ -521,21 +648,17 @@ export function InvoiceFormPage() {
 
           <InputField
             id="inv-number"
-            label="Invoice Serial Number"
+            label={isGst ? "Invoice Serial Number" : "Receipt Number"}
             value={invoiceNumber}
             onChange={(e) => setInvoiceNumber(e.target.value)}
             error={fieldErrors.invoiceNumber}
-            placeholder={
-              selectedFirm
-                ? `e.g. ${selectedFirm.invoicePrefix}-001`
-                : "e.g. INV-001"
-            }
-            hint="Manually entered. Unique within the selected firm."
+            placeholder={isGst ? "Enter manually (e.g. 66)" : "Enter manually (e.g. 101)"}
+            hint="Manually entered. Required to finalize; unique per firm and mode."
           />
 
           <InputField
             id="inv-date"
-            label="Invoice Date"
+            label={isGst ? "Invoice Date" : "Receipt Date"}
             type="date"
             required
             value={invoiceDate}
@@ -548,10 +671,15 @@ export function InvoiceFormPage() {
           <p className="mt-3 rounded bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
             <span className="font-semibold text-emerald-900">
               {selectedFirm.legalName}
-            </span>{" "}
-            • GSTIN:{" "}
-            <span className="font-mono">{selectedFirm.gstin}</span> •{" "}
-            {selectedFirm.address}
+            </span>
+            {isGst && (
+              <>
+                {" "}
+                • GSTIN:{" "}
+                <span className="font-mono">{selectedFirm.gstin}</span>
+              </>
+            )}{" "}
+            • {selectedFirm.address}
           </p>
         )}
       </section>
@@ -560,7 +688,7 @@ export function InvoiceFormPage() {
       <section className="rounded-lg border border-emerald-200 bg-white p-5">
         <div className="mb-4 flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
           <h2 className="text-sm font-semibold uppercase tracking-wide text-emerald-700">
-            2. Customer Details
+            3. Customer Details
           </h2>
           <Button
             type="button"
@@ -594,7 +722,7 @@ export function InvoiceFormPage() {
           />
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className={`grid gap-4 ${isGst ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
           <InputField
             id="inv-client-name"
             label="Customer Name"
@@ -604,15 +732,6 @@ export function InvoiceFormPage() {
             placeholder="Customer or company name"
           />
           <InputField
-            id="inv-client-gstin"
-            label="Customer GSTIN"
-            maxLength={15}
-            value={clientGstin}
-            onChange={(e) => setClientGstin(e.target.value.toUpperCase())}
-            error={fieldErrors.clientGstin}
-            placeholder="Optional (15-character GSTIN)"
-          />
-          <InputField
             id="inv-client-phone"
             label="Contact Number"
             value={clientPhone}
@@ -620,37 +739,51 @@ export function InvoiceFormPage() {
             error={fieldErrors.clientPhone}
             placeholder="Optional"
           />
-          <InputField
-            id="inv-client-email"
-            label="Email"
-            type="email"
-            value={clientEmail}
-            onChange={(e) => setClientEmail(e.target.value)}
-            error={fieldErrors.clientEmail}
-            placeholder="Optional"
-          />
-          <InputField
-            id="inv-client-state"
-            label="State"
-            value={clientState}
-            onChange={(e) => setClientState(e.target.value)}
-            error={fieldErrors.clientState}
-            placeholder="Optional"
-          />
-          <InputField
-            id="inv-client-state-code"
-            label="State Code"
-            maxLength={2}
-            value={clientStateCode}
-            onChange={(e) => setClientStateCode(e.target.value)}
-            error={fieldErrors.clientStateCode}
-            placeholder="e.g. 27"
-          />
+
+          {isGst && (
+            <>
+              <InputField
+                id="inv-client-gstin"
+                label="Party GSTIN"
+                maxLength={15}
+                value={clientGstin}
+                onChange={(e) => setClientGstin(e.target.value.toUpperCase())}
+                error={fieldErrors.clientGstin}
+                placeholder="Optional (15-character GSTIN)"
+              />
+              <InputField
+                id="inv-client-email"
+                label="Email"
+                type="email"
+                value={clientEmail}
+                onChange={(e) => setClientEmail(e.target.value)}
+                error={fieldErrors.clientEmail}
+                placeholder="Optional"
+              />
+              <InputField
+                id="inv-client-state"
+                label="State"
+                value={clientState}
+                onChange={(e) => setClientState(e.target.value)}
+                error={fieldErrors.clientState}
+                placeholder="Optional"
+              />
+              <InputField
+                id="inv-client-state-code"
+                label="State Code"
+                maxLength={2}
+                value={clientStateCode}
+                onChange={(e) => setClientStateCode(e.target.value)}
+                error={fieldErrors.clientStateCode}
+                placeholder="e.g. 06"
+              />
+            </>
+          )}
         </div>
         <div className="mt-4">
           <InputField
             id="inv-client-address"
-            label="Customer Address"
+            label="Address"
             value={clientAddress}
             onChange={(e) => setClientAddress(e.target.value)}
             error={fieldErrors.clientAddress}
@@ -663,19 +796,33 @@ export function InvoiceFormPage() {
       <section className="rounded-lg border border-emerald-200 bg-white p-5">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-sm font-semibold uppercase tracking-wide text-emerald-700">
-            3. Product / Item Details (GST: CGST 9% + SGST 9%)
+            4.{" "}
+            {isGst
+              ? "Product / Item Details (GST: CGST 9% + SGST 9%)"
+              : "Items (No GST)"}
           </h2>
-          <Button type="button" variant="secondary" size="sm" onClick={addItemRow}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={addItemRow}
+          >
             + Add Row
           </Button>
         </div>
 
         <div className="space-y-4">
           {items.map((row, idx) => {
-            const calc = calculateInvoiceItem({
-              quantity: row.quantity || "0",
-              unitPrice: row.unitPrice || "0",
-            });
+            const calc = isGst
+              ? calculateInvoiceItem({
+                  quantity: row.quantity || "0",
+                  unitPrice: row.unitPrice || "0",
+                })
+              : calculateReceiptItem({
+                  quantity: row.quantity || "0",
+                  unitPrice: row.unitPrice || "0",
+                });
+
             return (
               <div
                 key={row.key}
@@ -699,7 +846,7 @@ export function InvoiceFormPage() {
                 <div className="grid gap-3 md:grid-cols-12">
                   <div className="md:col-span-4 space-y-1">
                     <label className="block text-xs font-medium text-emerald-700">
-                      Pick Saved Product (optional)
+                      Select Saved Product (or type manually)
                     </label>
                     <SearchableSelect
                       options={productOptions}
@@ -708,9 +855,11 @@ export function InvoiceFormPage() {
                       placeholder="Search product catalog..."
                     />
                   </div>
-                  <div className="md:col-span-4 space-y-1">
+                  <div
+                    className={`${isGst ? "md:col-span-4" : "md:col-span-6"} space-y-1`}
+                  >
                     <label className="block text-xs font-medium text-emerald-700">
-                      Item / Product Name *
+                      Item Description *
                     </label>
                     <input
                       type="text"
@@ -718,7 +867,7 @@ export function InvoiceFormPage() {
                       onChange={(e) =>
                         updateItemField(row.key, "productName", e.target.value)
                       }
-                      placeholder="Product or service name"
+                      placeholder="Product or item name"
                       className="block w-full rounded-md border border-emerald-200 bg-white px-3 py-2 text-sm focus:border-emerald-600 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                     />
                     {fieldErrors[`items.${idx}.productName`] && (
@@ -727,20 +876,22 @@ export function InvoiceFormPage() {
                       </p>
                     )}
                   </div>
-                  <div className="md:col-span-2 space-y-1">
-                    <label className="block text-xs font-medium text-emerald-700">
-                      HSN Code
-                    </label>
-                    <input
-                      type="text"
-                      value={row.hsnCode}
-                      onChange={(e) =>
-                        updateItemField(row.key, "hsnCode", e.target.value)
-                      }
-                      placeholder="Optional"
-                      className="block w-full rounded-md border border-emerald-200 bg-white px-3 py-2 text-sm focus:border-emerald-600 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                    />
-                  </div>
+                  {isGst && (
+                    <div className="md:col-span-2 space-y-1">
+                      <label className="block text-xs font-medium text-emerald-700">
+                        HSN Code
+                      </label>
+                      <input
+                        type="text"
+                        value={row.hsnCode}
+                        onChange={(e) =>
+                          updateItemField(row.key, "hsnCode", e.target.value)
+                        }
+                        placeholder="Optional"
+                        className="block w-full rounded-md border border-emerald-200 bg-white px-3 py-2 text-sm focus:border-emerald-600 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      />
+                    </div>
+                  )}
                   <div className="md:col-span-2 space-y-1">
                     <label className="block text-xs font-medium text-emerald-700">
                       Unit *
@@ -758,7 +909,7 @@ export function InvoiceFormPage() {
 
                   <div className="md:col-span-6 space-y-1">
                     <label className="block text-xs font-medium text-emerald-700">
-                      Description (optional)
+                      Extra Details (optional)
                     </label>
                     <input
                       type="text"
@@ -815,30 +966,41 @@ export function InvoiceFormPage() {
 
                 {/* Live row calculation readout */}
                 <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 border-t border-emerald-200 pt-2 text-xs text-emerald-700">
-                  <span>
-                    Taxable:{" "}
-                    <strong className="text-emerald-950">
-                      {formatIndianCurrency(calc.taxableAmount)}
-                    </strong>
-                  </span>
-                  <span>
-                    CGST (9%):{" "}
-                    <strong className="text-emerald-950">
-                      {formatIndianCurrency(calc.cgstAmount)}
-                    </strong>
-                  </span>
-                  <span>
-                    SGST (9%):{" "}
-                    <strong className="text-emerald-950">
-                      {formatIndianCurrency(calc.sgstAmount)}
-                    </strong>
-                  </span>
-                  <span className="ml-auto">
-                    Row Total:{" "}
-                    <strong className="text-emerald-950">
-                      {formatIndianCurrency(calc.totalAmount)}
-                    </strong>
-                  </span>
+                  {isGst ? (
+                    <>
+                      <span>
+                        Taxable:{" "}
+                        <strong className="text-emerald-950">
+                          {formatIndianCurrency(calc.taxableAmount)}
+                        </strong>
+                      </span>
+                      <span>
+                        CGST (9%):{" "}
+                        <strong className="text-emerald-950">
+                          {formatIndianCurrency(calc.cgstAmount)}
+                        </strong>
+                      </span>
+                      <span>
+                        SGST (9%):{" "}
+                        <strong className="text-emerald-950">
+                          {formatIndianCurrency(calc.sgstAmount)}
+                        </strong>
+                      </span>
+                      <span className="ml-auto">
+                        Row Total:{" "}
+                        <strong className="text-emerald-950">
+                          {formatIndianCurrency(calc.totalAmount)}
+                        </strong>
+                      </span>
+                    </>
+                  ) : (
+                    <span className="ml-auto">
+                      Item Total (Qty × Rate):{" "}
+                      <strong className="text-emerald-950">
+                        {formatIndianCurrency(calc.totalAmount)}
+                      </strong>
+                    </span>
+                  )}
                 </div>
               </div>
             );
@@ -846,20 +1008,96 @@ export function InvoiceFormPage() {
         </div>
       </section>
 
+      {/* Non-GST Optional Warranty & Discount */}
+      {!isGst && (
+        <section className="rounded-lg border border-emerald-200 bg-white p-5">
+          <h2 className="mb-4 text-sm font-semibold uppercase tracking-wide text-emerald-700">
+            5. Warranty &amp; Discount (Optional)
+          </h2>
+          <div className="grid gap-5 sm:grid-cols-2">
+            {/* Warranty checkbox */}
+            <div className="space-y-3 rounded-md border border-emerald-200 bg-emerald-50/60 p-4">
+              <label className="flex items-center gap-2.5 text-sm font-semibold text-emerald-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeWarranty}
+                  onChange={(e) => setIncludeWarranty(e.target.checked)}
+                  className="h-4 w-4 rounded border-emerald-300 text-emerald-700 focus:ring-emerald-500"
+                />
+                Include Warranty: {DEFAULT_WARRANTY_TEXT}
+              </label>
+              {includeWarranty && (
+                <InputField
+                  id="rcp-warranty-text"
+                  label="Warranty Details"
+                  value={warrantyText}
+                  onChange={(e) => setWarrantyText(e.target.value)}
+                  placeholder={DEFAULT_WARRANTY_TEXT}
+                />
+              )}
+            </div>
+
+            {/* Discount checkbox */}
+            <div className="space-y-3 rounded-md border border-emerald-200 bg-emerald-50/60 p-4">
+              <label className="flex items-center gap-2.5 text-sm font-semibold text-emerald-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hasDiscount}
+                  onChange={(e) => {
+                    setHasDiscount(e.target.checked);
+                    if (!e.target.checked) {
+                      setDiscountAmount("");
+                      setDiscountLabel("");
+                    }
+                  }}
+                  className="h-4 w-4 rounded border-emerald-300 text-emerald-700 focus:ring-emerald-500"
+                />
+                Apply Discount
+              </label>
+              {hasDiscount && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <InputField
+                    id="rcp-discount-amount"
+                    label="Discount Amount (₹)"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    value={discountAmount}
+                    onChange={(e) => setDiscountAmount(e.target.value)}
+                    error={fieldErrors.discountAmount}
+                    placeholder="0.00"
+                  />
+                  <InputField
+                    id="rcp-discount-label"
+                    label="Discount Details (optional)"
+                    value={discountLabel}
+                    onChange={(e) => setDiscountLabel(e.target.value)}
+                    placeholder="e.g. Cash Discount"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Summary & Notes */}
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="space-y-4 rounded-lg border border-emerald-200 bg-white p-5 lg:col-span-7">
-          <div className="rounded-md border border-emerald-200 bg-emerald-50 p-4">
-            <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
-              Amount in Words (Automatic)
-            </p>
-            <p className="mt-1 text-sm font-semibold text-emerald-950">
-              {liveAmountInWords}
-            </p>
-          </div>
+          {isGst && (
+            <div className="rounded-md border border-emerald-200 bg-emerald-50 p-4">
+              <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
+                Amount in Words (Automatic)
+              </p>
+              <p className="mt-1 text-sm font-semibold text-emerald-950">
+                {liveAmountInWords}
+              </p>
+            </div>
+          )}
           <TextAreaField
             id="inv-notes"
-            label="Invoice Notes (optional)"
+            label={isGst ? "Invoice Notes (optional)" : "Receipt Notes (optional)"}
             rows={3}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
@@ -869,33 +1107,56 @@ export function InvoiceFormPage() {
 
         <div className="rounded-lg border border-emerald-200 bg-white p-5 lg:col-span-5">
           <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-emerald-700">
-            Invoice Totals
+            {isGst ? "Invoice Totals" : "Receipt Totals"}
           </h3>
           <dl className="space-y-2 text-sm">
-            <div className="flex justify-between">
-              <dt className="text-emerald-700">Subtotal (Taxable)</dt>
-              <dd className="font-semibold text-emerald-950">
-                {formatIndianCurrency(liveTotals.subtotal)}
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-emerald-700">CGST (9%)</dt>
-              <dd className="font-semibold text-emerald-950">
-                {formatIndianCurrency(liveTotals.totalCgst)}
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-emerald-700">SGST (9%)</dt>
-              <dd className="font-semibold text-emerald-950">
-                {formatIndianCurrency(liveTotals.totalSgst)}
-              </dd>
-            </div>
-            <div className="flex justify-between border-t border-emerald-200 pt-2">
-              <dt className="text-emerald-800">Total GST (18%)</dt>
-              <dd className="font-semibold text-emerald-950">
-                {formatIndianCurrency(liveTotals.totalTax)}
-              </dd>
-            </div>
+            {isGst ? (
+              <>
+                <div className="flex justify-between">
+                  <dt className="text-emerald-700">Subtotal (Taxable)</dt>
+                  <dd className="font-semibold text-emerald-950">
+                    {formatIndianCurrency(liveTotals.subtotal)}
+                  </dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-emerald-700">CGST (9%)</dt>
+                  <dd className="font-semibold text-emerald-950">
+                    {formatIndianCurrency(liveTotals.totalCgst)}
+                  </dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-emerald-700">SGST (9%)</dt>
+                  <dd className="font-semibold text-emerald-950">
+                    {formatIndianCurrency(liveTotals.totalSgst)}
+                  </dd>
+                </div>
+                <div className="flex justify-between border-t border-emerald-200 pt-2">
+                  <dt className="text-emerald-800">Total GST (18%)</dt>
+                  <dd className="font-semibold text-emerald-950">
+                    {formatIndianCurrency(liveTotals.totalTax)}
+                  </dd>
+                </div>
+              </>
+            ) : (
+              hasDiscount && (
+                <>
+                  <div className="flex justify-between">
+                    <dt className="text-emerald-700">Subtotal</dt>
+                    <dd className="font-semibold text-emerald-950">
+                      {formatIndianCurrency(liveTotals.subtotal)}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-emerald-700">
+                      Discount{discountLabel.trim() ? ` (${discountLabel.trim()})` : ""}
+                    </dt>
+                    <dd className="font-semibold text-emerald-950">
+                      − {formatIndianCurrency(liveTotals.discountAmount)}
+                    </dd>
+                  </div>
+                </>
+              )
+            )}
             <div className="flex justify-between border-t border-emerald-200 pt-3 text-base font-bold text-emerald-950">
               <dt>Final Amount</dt>
               <dd>{formatIndianCurrency(liveTotals.totalAmount)}</dd>
@@ -950,56 +1211,63 @@ export function InvoiceFormPage() {
               error={customerFieldErrors.name}
             />
             <InputField
-              id="qc-gstin"
-              label="GSTIN"
-              maxLength={15}
-              value={customerForm.gstin ?? ""}
-              onChange={(e) =>
-                setCustomerForm((p) => ({
-                  ...p,
-                  gstin: e.target.value.toUpperCase(),
-                }))
-              }
-              error={customerFieldErrors.gstin}
-            />
-            <InputField
               id="qc-phone"
-              label="Phone"
+              label="Contact Number"
               value={customerForm.phone ?? ""}
               onChange={(e) =>
                 setCustomerForm((p) => ({ ...p, phone: e.target.value }))
               }
               error={customerFieldErrors.phone}
             />
-            <InputField
-              id="qc-email"
-              label="Email"
-              type="email"
-              value={customerForm.email ?? ""}
-              onChange={(e) =>
-                setCustomerForm((p) => ({ ...p, email: e.target.value }))
-              }
-              error={customerFieldErrors.email}
-            />
-            <InputField
-              id="qc-state"
-              label="State"
-              value={customerForm.state ?? ""}
-              onChange={(e) =>
-                setCustomerForm((p) => ({ ...p, state: e.target.value }))
-              }
-              error={customerFieldErrors.state}
-            />
-            <InputField
-              id="qc-state-code"
-              label="State Code"
-              maxLength={2}
-              value={customerForm.stateCode ?? ""}
-              onChange={(e) =>
-                setCustomerForm((p) => ({ ...p, stateCode: e.target.value }))
-              }
-              error={customerFieldErrors.stateCode}
-            />
+            {isGst && (
+              <>
+                <InputField
+                  id="qc-gstin"
+                  label="GSTIN"
+                  maxLength={15}
+                  value={customerForm.gstin ?? ""}
+                  onChange={(e) =>
+                    setCustomerForm((p) => ({
+                      ...p,
+                      gstin: e.target.value.toUpperCase(),
+                    }))
+                  }
+                  error={customerFieldErrors.gstin}
+                />
+                <InputField
+                  id="qc-email"
+                  label="Email"
+                  type="email"
+                  value={customerForm.email ?? ""}
+                  onChange={(e) =>
+                    setCustomerForm((p) => ({ ...p, email: e.target.value }))
+                  }
+                  error={customerFieldErrors.email}
+                />
+                <InputField
+                  id="qc-state"
+                  label="State"
+                  value={customerForm.state ?? ""}
+                  onChange={(e) =>
+                    setCustomerForm((p) => ({ ...p, state: e.target.value }))
+                  }
+                  error={customerFieldErrors.state}
+                />
+                <InputField
+                  id="qc-state-code"
+                  label="State Code"
+                  maxLength={2}
+                  value={customerForm.stateCode ?? ""}
+                  onChange={(e) =>
+                    setCustomerForm((p) => ({
+                      ...p,
+                      stateCode: e.target.value,
+                    }))
+                  }
+                  error={customerFieldErrors.stateCode}
+                />
+              </>
+            )}
           </div>
           <TextAreaField
             id="qc-address"

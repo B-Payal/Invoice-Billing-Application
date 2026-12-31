@@ -13,6 +13,11 @@ enum InvoiceStatus {
   CANCELLED
 }
 
+enum BillingMode {
+  WITH_GST
+  WITHOUT_GST
+}
+
 model User {
   id         String     @id @default(cuid())
   email      String     @unique
@@ -36,8 +41,10 @@ model Business {
   phone              String?
   email              String?
   logo               String?
-  invoicePrefix      String
-  termsAndConditions String?
+  invoicePrefix       String
+  nextGstSequence     Int     @default(1)
+  nextReceiptSequence Int     @default(1)
+  termsAndConditions  String?
   bankName           String?
   bankAccountNumber  String?
   bankIfsc           String?
@@ -112,6 +119,9 @@ model Invoice {
   invoiceNumber String?
   invoiceDate   DateTime @default(now())
 
+  // Billing mode distinguishes GST Tax Invoices from non-GST Normal Receipts.
+  billingMode BillingMode @default(WITH_GST)
+
   status InvoiceStatus @default(DRAFT)
 
   businessId String
@@ -147,16 +157,21 @@ model Invoice {
   clientState     String?
   clientStateCode String?
 
-  // Fixed intra-state GST rates applied (9% CGST + 9% SGST = 18%)
-  cgstRate      Decimal @default(9) @db.Decimal(5, 2)
-  sgstRate      Decimal @default(9) @db.Decimal(5, 2)
-  subtotal      Decimal @default(0) @db.Decimal(12, 2)
-  totalCgst     Decimal @default(0) @db.Decimal(12, 2)
-  totalSgst     Decimal @default(0) @db.Decimal(12, 2)
-  totalIgst     Decimal @default(0) @db.Decimal(12, 2)
-  totalTax      Decimal @default(0) @db.Decimal(12, 2)
-  totalAmount   Decimal @default(0) @db.Decimal(12, 2)
-  amountInWords String  @default("")
+  // Fixed intra-state GST rates applied for WITH_GST (9% CGST + 9% SGST = 18%); 0 for WITHOUT_GST
+  cgstRate        Decimal @default(9) @db.Decimal(5, 2)
+  sgstRate        Decimal @default(9) @db.Decimal(5, 2)
+  subtotal        Decimal @default(0) @db.Decimal(12, 2)
+  totalCgst       Decimal @default(0) @db.Decimal(12, 2)
+  totalSgst       Decimal @default(0) @db.Decimal(12, 2)
+  totalIgst       Decimal @default(0) @db.Decimal(12, 2)
+  totalTax        Decimal @default(0) @db.Decimal(12, 2)
+  hasDiscount     Boolean @default(false)
+  discountLabel   String?
+  discountAmount  Decimal @default(0) @db.Decimal(12, 2)
+  includeWarranty Boolean @default(false)
+  warrantyText    String?
+  totalAmount     Decimal @default(0) @db.Decimal(12, 2)
+  amountInWords   String  @default("")
 
   notes              String?
   finalizedAt        DateTime?
@@ -168,7 +183,8 @@ model Invoice {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@unique([businessId, invoiceNumber])
+  @@unique([businessId, billingMode, invoiceNumber])
+  @@index([businessId, billingMode, invoiceDate])
   @@index([businessId, invoiceDate])
   @@index([clientId])
   @@index([status])

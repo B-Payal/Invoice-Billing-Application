@@ -1,8 +1,16 @@
-import { Prisma, type Business, type InvoiceStatus } from "@prisma/client";
+import {
+  Prisma,
+  type BillingMode,
+  type Business,
+  type InvoiceStatus,
+} from "@prisma/client";
 import prisma from "../config/prisma.js";
 import { amountToIndianWords } from "../utils/amountInWords.js";
 import { AppError } from "../utils/appError.js";
-import { calculateInvoiceTotals } from "../utils/invoiceCalculator.js";
+import {
+  calculateInvoiceTotals,
+  calculateReceiptTotals,
+} from "../utils/invoiceCalculator.js";
 import { buildPaginationMeta } from "../utils/response.js";
 import type {
   CancelInvoiceDto,
@@ -13,8 +21,11 @@ import type {
   UpdateInvoiceDto,
 } from "../validators/invoice.validator.js";
 
+export const DEFAULT_WARRANTY_TEXT = "Pump + Motor — 2 Years";
+
 const invoiceSummarySelect = {
   id: true,
+  billingMode: true,
   invoiceNumber: true,
   invoiceDate: true,
   status: true,
@@ -24,12 +35,18 @@ const invoiceSummarySelect = {
   businessGstin: true,
   clientId: true,
   clientName: true,
+  clientPhone: true,
   clientGstin: true,
   subtotal: true,
   totalCgst: true,
   totalSgst: true,
   totalIgst: true,
   totalTax: true,
+  hasDiscount: true,
+  discountLabel: true,
+  discountAmount: true,
+  includeWarranty: true,
+  warrantyText: true,
   totalAmount: true,
   amountInWords: true,
   finalizedAt: true,
@@ -152,12 +169,14 @@ async function validateProductOwnership(
 async function ensureUniqueInvoiceNumber(
   tx: Prisma.TransactionClient,
   businessId: string,
+  billingMode: BillingMode,
   invoiceNumber: string,
   excludeInvoiceId?: string
 ) {
   const existing = await tx.invoice.findFirst({
     where: {
       businessId,
+      billingMode,
       invoiceNumber,
       ...(excludeInvoiceId ? { id: { not: excludeInvoiceId } } : {}),
     },
@@ -165,10 +184,38 @@ async function ensureUniqueInvoiceNumber(
   });
 
   if (existing) {
+    const label = billingMode === "WITH_GST" ? "Invoice" : "Receipt";
     throw AppError.conflict(
-      `Invoice number "${invoiceNumber}" already exists for this business`
+      `${label} number "${invoiceNumber}" already exists for this business`
     );
   }
+}
+
+function computeTotalsForMode(
+  billingMode: BillingMode,
+  items: Array<{ quantity: string | number; unitPrice: string | number }>,
+  options: { hasDiscount?: boolean; discountAmount?: string | number }
+) {
+  if (billingMode === "WITHOUT_GST") {
+    try {
+      const receipt = calculateReceiptTotals(items, options);
+      return {
+        ...receipt,
+        amountInWords: amountToIndianWords(receipt.totalAmount),
+      };
+    } catch (err) {
+      throw AppError.badRequest(
+        err instanceof Error ? err.message : "Invalid receipt discount amount"
+      );
+    }
+  }
+
+  const gst = calculateInvoiceTotals(items);
+  return {
+    ...gst,
+    discountAmount: "0.00",
+    amountInWords: amountToIndianWords(gst.totalAmount),
+  };
 }
 
 function buildInvoiceItemsCreateData(
@@ -197,7 +244,8 @@ function buildInvoiceItemsCreateData(
 }
 
 export async function getInvoices(ownerId: string, query: ListInvoicesQuery) {
-  const { page, limit, search, businessId, status, fromDate, toDate } = query;
+  const { page, limit, search, businessId, billingMode, status, fromDate, toDate } =
+    query;
   const skip = (page - 1) * limit;
 
   if (businessId) {
@@ -222,6 +270,7 @@ export async function getInvoices(ownerId: string, query: ListInvoicesQuery) {
   const where: Prisma.InvoiceWhereInput = {
     business: { ownerId },
     ...(businessId ? { businessId } : {}),
+    ...(billingMode ? { billingMode } : {}),
     ...(status ? { status } : {}),
     ...(fromDate || toDate ? { invoiceDate: dateFilter } : {}),
     ...(search
@@ -230,6 +279,7 @@ export async function getInvoices(ownerId: string, query: ListInvoicesQuery) {
             { invoiceNumber: { contains: search, mode: "insensitive" } },
             { clientName: { contains: search, mode: "insensitive" } },
             { clientGstin: { contains: search, mode: "insensitive" } },
+            { clientPhone: { contains: search, mode: "insensitive" } },
           ],
         }
       : {}),
@@ -266,7 +316,7 @@ export async function getInvoiceById(ownerId: string, id: string) {
   });
 
   if (!invoice) {
-    throw AppError.notFound("Invoice not found");
+    throw AppError.notFound("Invoice or receipt not found");
   }
 
   return invoice;
@@ -282,8 +332,18 @@ export async function createInvoice(ownerId: string, dto: CreateInvoiceDto) {
       throw AppError.notFound("Business not found");
     }
 
-    if (dto.invoiceNumber) {
-      await ensureUniqueInvoiceNumber(tx, business.id, dto.invoiceNumber);
+    const billingMode: BillingMode = dto.billingMode;
+
+    // Serial/receipt numbers are always entered manually (never auto-generated).
+    const invoiceNumber: string | null = dto.invoiceNumber ?? null;
+    if (invoiceNumber) {
+      await ensureUniqueInvoiceNumber(tx, business.id, billingMode, invoiceNumber);
+    } else if (dto.status === "FINALIZED") {
+      throw AppError.badRequest(
+        billingMode === "WITH_GST"
+          ? "Invoice serial number is required to finalize"
+          : "Receipt number is required to finalize"
+      );
     }
 
     const clientSnapshot = await resolveClientSnapshot(tx, ownerId, {
@@ -292,41 +352,49 @@ export async function createInvoice(ownerId: string, dto: CreateInvoiceDto) {
       clientPhone: dto.clientPhone,
       clientEmail: dto.clientEmail,
       clientAddress: dto.clientAddress,
-      clientGstin: dto.clientGstin,
-      clientState: dto.clientState,
-      clientStateCode: dto.clientStateCode,
+      clientGstin: billingMode === "WITH_GST" ? dto.clientGstin : null,
+      clientState: billingMode === "WITH_GST" ? dto.clientState : null,
+      clientStateCode: billingMode === "WITH_GST" ? dto.clientStateCode : null,
     });
 
-    if (dto.status === "FINALIZED") {
-      if (!dto.invoiceNumber) {
-        throw AppError.badRequest(
-          "Invoice number is required to finalize an invoice"
-        );
-      }
-      if (!clientSnapshot.clientName) {
-        throw AppError.badRequest(
-          "Customer name is required to finalize an invoice"
-        );
-      }
+    if (dto.status === "FINALIZED" && !clientSnapshot.clientName) {
+      throw AppError.badRequest(
+        "Customer name is required to finalize"
+      );
     }
 
     await validateProductOwnership(tx, ownerId, dto.items);
 
-    // Always recalculate all taxes and totals on the backend.
-    const totals = calculateInvoiceTotals(
+    const includeWarranty =
+      billingMode === "WITHOUT_GST" ? Boolean(dto.includeWarranty) : false;
+    const warrantyText = includeWarranty
+      ? dto.warrantyText?.trim() || DEFAULT_WARRANTY_TEXT
+      : null;
+
+    const hasDiscount =
+      billingMode === "WITHOUT_GST" ? Boolean(dto.hasDiscount) : false;
+    const discountLabel = hasDiscount ? dto.discountLabel?.trim() || null : null;
+
+    // Always recalculate totals authoritatively on the backend.
+    const totals = computeTotalsForMode(
+      billingMode,
       dto.items.map((item) => ({
         quantity: item.quantity,
         unitPrice: item.unitPrice,
-      }))
+      })),
+      {
+        hasDiscount,
+        discountAmount: dto.discountAmount,
+      }
     );
-    const amountInWords = amountToIndianWords(totals.totalAmount);
 
     const status: InvoiceStatus = dto.status;
 
     return tx.invoice.create({
       data: {
         businessId: business.id,
-        invoiceNumber: dto.invoiceNumber ?? null,
+        billingMode,
+        invoiceNumber,
         invoiceDate: dto.invoiceDate,
         status,
         finalizedAt: status === "FINALIZED" ? new Date() : null,
@@ -339,8 +407,13 @@ export async function createInvoice(ownerId: string, dto: CreateInvoiceDto) {
         totalSgst: new Prisma.Decimal(totals.totalSgst),
         totalIgst: new Prisma.Decimal(totals.totalIgst),
         totalTax: new Prisma.Decimal(totals.totalTax),
+        hasDiscount,
+        discountLabel,
+        discountAmount: new Prisma.Decimal(totals.discountAmount),
+        includeWarranty,
+        warrantyText,
         totalAmount: new Prisma.Decimal(totals.totalAmount),
-        amountInWords,
+        amountInWords: totals.amountInWords,
         notes: dto.notes ?? null,
         items: {
           create: buildInvoiceItemsCreateData(dto.items, totals.items),
@@ -375,19 +448,22 @@ export async function updateDraftInvoice(
     });
 
     if (!existing) {
-      throw AppError.notFound("Invoice not found");
+      throw AppError.notFound("Invoice or receipt not found");
     }
 
     if (existing.status !== "DRAFT") {
       throw AppError.conflict(
-        `Only DRAFT invoices can be edited. This invoice is ${existing.status}.`
+        `Only DRAFT records can be edited. This record is ${existing.status}.`
       );
     }
+
+    const billingMode = existing.billingMode;
 
     if (dto.invoiceNumber !== undefined && dto.invoiceNumber !== null) {
       await ensureUniqueInvoiceNumber(
         tx,
         existing.businessId,
+        billingMode,
         dto.invoiceNumber,
         existing.id
       );
@@ -422,38 +498,95 @@ export async function updateDraftInvoice(
               ? dto.clientAddress
               : existing.clientAddress,
           clientGstin:
-            dto.clientGstin !== undefined
-              ? dto.clientGstin
-              : existing.clientGstin,
+            billingMode === "WITH_GST"
+              ? dto.clientGstin !== undefined
+                ? dto.clientGstin
+                : existing.clientGstin
+              : null,
           clientState:
-            dto.clientState !== undefined
-              ? dto.clientState
-              : existing.clientState,
+            billingMode === "WITH_GST"
+              ? dto.clientState !== undefined
+                ? dto.clientState
+                : existing.clientState
+              : null,
           clientStateCode:
-            dto.clientStateCode !== undefined
-              ? dto.clientStateCode
-              : existing.clientStateCode,
+            billingMode === "WITH_GST"
+              ? dto.clientStateCode !== undefined
+                ? dto.clientStateCode
+                : existing.clientStateCode
+              : null,
         })
       : undefined;
 
-    let totalsUpdate: Prisma.InvoiceUncheckedUpdateInput = {};
+    const nextIncludeWarranty =
+      billingMode === "WITHOUT_GST"
+        ? dto.includeWarranty !== undefined
+          ? dto.includeWarranty
+          : existing.includeWarranty
+        : false;
+    const nextWarrantyText = nextIncludeWarranty
+      ? (dto.warrantyText !== undefined
+          ? dto.warrantyText?.trim()
+          : existing.warrantyText) || DEFAULT_WARRANTY_TEXT
+      : null;
 
-    if (dto.items) {
-      await validateProductOwnership(tx, ownerId, dto.items);
+    const nextHasDiscount =
+      billingMode === "WITHOUT_GST"
+        ? dto.hasDiscount !== undefined
+          ? dto.hasDiscount
+          : existing.hasDiscount
+        : false;
+    const nextDiscountLabel = nextHasDiscount
+      ? dto.discountLabel !== undefined
+        ? dto.discountLabel?.trim() || null
+        : existing.discountLabel
+      : null;
+    const nextDiscountAmountInput = nextHasDiscount
+      ? dto.discountAmount !== undefined
+        ? dto.discountAmount
+        : existing.discountAmount.toString()
+      : "0";
 
-      const totals = calculateInvoiceTotals(
-        dto.items.map((item) => ({
+    const itemsToCalc = dto.items
+      ? dto.items.map((item) => ({
           quantity: item.quantity,
           unitPrice: item.unitPrice,
         }))
-      );
-      const amountInWords = amountToIndianWords(totals.totalAmount);
+      : existing.items.map((item) => ({
+          quantity: item.quantity.toString(),
+          unitPrice: item.unitPrice.toString(),
+        }));
 
-      await tx.invoiceItem.deleteMany({
-        where: { invoiceId: existing.id },
+    let totalsUpdate: Prisma.InvoiceUncheckedUpdateInput = {
+      includeWarranty: nextIncludeWarranty,
+      warrantyText: nextWarrantyText,
+      hasDiscount: nextHasDiscount,
+      discountLabel: nextDiscountLabel,
+    };
+
+    const shouldRecalculate =
+      Boolean(dto.items) ||
+      dto.hasDiscount !== undefined ||
+      dto.discountAmount !== undefined;
+
+    if (shouldRecalculate) {
+      if (dto.items) {
+        await validateProductOwnership(tx, ownerId, dto.items);
+      }
+
+      const totals = computeTotalsForMode(billingMode, itemsToCalc, {
+        hasDiscount: nextHasDiscount,
+        discountAmount: nextDiscountAmountInput,
       });
 
+      if (dto.items) {
+        await tx.invoiceItem.deleteMany({
+          where: { invoiceId: existing.id },
+        });
+      }
+
       totalsUpdate = {
+        ...totalsUpdate,
         cgstRate: new Prisma.Decimal(totals.cgstRate),
         sgstRate: new Prisma.Decimal(totals.sgstRate),
         subtotal: new Prisma.Decimal(totals.subtotal),
@@ -461,11 +594,16 @@ export async function updateDraftInvoice(
         totalSgst: new Prisma.Decimal(totals.totalSgst),
         totalIgst: new Prisma.Decimal(totals.totalIgst),
         totalTax: new Prisma.Decimal(totals.totalTax),
+        discountAmount: new Prisma.Decimal(totals.discountAmount),
         totalAmount: new Prisma.Decimal(totals.totalAmount),
-        amountInWords,
-        items: {
-          create: buildInvoiceItemsCreateData(dto.items, totals.items),
-        },
+        amountInWords: totals.amountInWords,
+        ...(dto.items
+          ? {
+              items: {
+                create: buildInvoiceItemsCreateData(dto.items, totals.items),
+              },
+            }
+          : {}),
       };
     }
 
@@ -512,12 +650,24 @@ export async function finalizeInvoice(
     });
 
     if (!existing) {
-      throw AppError.notFound("Invoice not found");
+      throw AppError.notFound("Invoice or receipt not found");
     }
 
     if (existing.status !== "DRAFT") {
       throw AppError.conflict(
-        `Only DRAFT invoices can be finalized. This invoice is ${existing.status}.`
+        `Only DRAFT records can be finalized. This record is ${existing.status}.`
+      );
+    }
+
+    if (!existing.clientName) {
+      throw AppError.badRequest(
+        "Customer name is required before finalizing"
+      );
+    }
+
+    if (existing.items.length === 0) {
+      throw AppError.badRequest(
+        "At least one line item is required before finalizing"
       );
     }
 
@@ -528,37 +678,31 @@ export async function finalizeInvoice(
 
     if (!invoiceNumber) {
       throw AppError.badRequest(
-        "Invoice number is required before finalizing an invoice"
-      );
-    }
-
-    if (!existing.clientName) {
-      throw AppError.badRequest(
-        "Customer name is required before finalizing an invoice"
-      );
-    }
-
-    if (existing.items.length === 0) {
-      throw AppError.badRequest(
-        "At least one line item is required before finalizing an invoice"
+        existing.billingMode === "WITH_GST"
+          ? "Invoice serial number is required before finalizing"
+          : "Receipt number is required before finalizing"
       );
     }
 
     await ensureUniqueInvoiceNumber(
       tx,
       existing.businessId,
+      existing.billingMode,
       invoiceNumber,
       existing.id
     );
 
-    // Re-verify totals on backend at finalization time
-    const totals = calculateInvoiceTotals(
+    const totals = computeTotalsForMode(
+      existing.billingMode,
       existing.items.map((item) => ({
         quantity: item.quantity.toString(),
         unitPrice: item.unitPrice.toString(),
-      }))
+      })),
+      {
+        hasDiscount: existing.hasDiscount,
+        discountAmount: existing.discountAmount.toString(),
+      }
     );
-    const amountInWords = amountToIndianWords(totals.totalAmount);
 
     return tx.invoice.update({
       where: { id: existing.id },
@@ -575,8 +719,9 @@ export async function finalizeInvoice(
         totalSgst: new Prisma.Decimal(totals.totalSgst),
         totalIgst: new Prisma.Decimal(totals.totalIgst),
         totalTax: new Prisma.Decimal(totals.totalTax),
+        discountAmount: new Prisma.Decimal(totals.discountAmount),
         totalAmount: new Prisma.Decimal(totals.totalAmount),
-        amountInWords,
+        amountInWords: totals.amountInWords,
       },
       include: {
         items: {
@@ -602,11 +747,11 @@ export async function cancelInvoice(
     });
 
     if (!existing) {
-      throw AppError.notFound("Invoice not found");
+      throw AppError.notFound("Invoice or receipt not found");
     }
 
     if (existing.status === "CANCELLED") {
-      throw AppError.conflict("Invoice is already cancelled");
+      throw AppError.conflict("Record is already cancelled");
     }
 
     return tx.invoice.update({
@@ -636,12 +781,12 @@ export async function deleteDraftInvoice(ownerId: string, id: string) {
     });
 
     if (!existing) {
-      throw AppError.notFound("Invoice not found");
+      throw AppError.notFound("Invoice or receipt not found");
     }
 
     if (existing.status !== "DRAFT") {
       throw AppError.conflict(
-        `Only DRAFT invoices can be deleted. ${existing.status} invoices must be retained for audit purposes.`
+        `Only DRAFT records can be deleted. ${existing.status} records must be retained for audit purposes.`
       );
     }
 

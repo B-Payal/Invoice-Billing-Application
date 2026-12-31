@@ -217,7 +217,12 @@ export function DashboardPage() {
                               <span className="font-mono text-xs">
                                 {inv.invoiceNumber ?? "DRAFT"}
                               </span>{" "}
-                              — {inv.clientName ?? "No customer"}
+                              — {inv.clientName ?? "No customer"}{" "}
+                              <span className="ml-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                                {inv.billingMode === "WITH_GST"
+                                  ? "GST"
+                                  : "Receipt"}
+                              </span>
                             </p>
                             <p className="text-xs text-emerald-700">
                               {new Date(inv.invoiceDate).toLocaleDateString(

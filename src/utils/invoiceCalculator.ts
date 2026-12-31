@@ -141,6 +141,69 @@ export function calculateInvoiceTotals(
   };
 }
 
+export interface CalculatedReceiptTotals {
+  cgstRate: string;
+  sgstRate: string;
+  subtotal: string;
+  discountAmount: string;
+  totalCgst: string;
+  totalSgst: string;
+  totalIgst: string;
+  totalTax: string;
+  totalAmount: string;
+  items: CalculatedInvoiceItem[];
+}
+
+export function calculateReceiptTotals(
+  inputs: InvoiceItemCalculationInput[],
+  options?: { hasDiscount?: boolean; discountAmount?: string | number }
+): CalculatedReceiptTotals {
+  let subtotalPaise = 0n;
+
+  const items = inputs.map((input) => {
+    const qtyScaled = parseScaledDecimal(input.quantity, 3);
+    const rateScaled = parseScaledDecimal(input.unitPrice, 2);
+    const linePaise = roundHalfUpDiv(qtyScaled * rateScaled, QUANTITY_SCALE);
+    subtotalPaise += linePaise;
+    const lineStr = formatScaled(linePaise, 2);
+
+    return {
+      quantity: formatScaled(qtyScaled, 3),
+      unitPrice: formatScaled(rateScaled, 2),
+      gstRate: "0.00",
+      taxableAmount: lineStr,
+      cgstAmount: "0.00",
+      sgstAmount: "0.00",
+      igstAmount: "0.00",
+      totalTax: "0.00",
+      totalAmount: lineStr,
+    };
+  });
+
+  let discountPaise = 0n;
+  if (options?.hasDiscount && options.discountAmount !== undefined) {
+    discountPaise = parseScaledDecimal(options.discountAmount, 2);
+    if (discountPaise > subtotalPaise) {
+      throw new Error("Discount amount cannot exceed receipt subtotal");
+    }
+  }
+
+  const grandTotalPaise = subtotalPaise - discountPaise;
+
+  return {
+    cgstRate: "0.00",
+    sgstRate: "0.00",
+    subtotal: formatScaled(subtotalPaise, 2),
+    discountAmount: formatScaled(discountPaise, 2),
+    totalCgst: "0.00",
+    totalSgst: "0.00",
+    totalIgst: "0.00",
+    totalTax: "0.00",
+    totalAmount: formatScaled(grandTotalPaise, 2),
+    items,
+  };
+}
+
 export function formatIndianCurrency(value: string | number): string {
   const scaled = parseScaledDecimal(value, 2);
   const abs = scaled < 0n ? -scaled : scaled;

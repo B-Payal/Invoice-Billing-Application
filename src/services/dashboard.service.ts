@@ -80,6 +80,7 @@ export async function getDashboardSummary(
       take: 5,
       select: {
         id: true,
+        billingMode: true,
         invoiceNumber: true,
         invoiceDate: true,
         status: true,

@@ -9,6 +9,7 @@ import {
   finalizeInvoice,
 } from "../api/invoices";
 import { InvoicePreview } from "../components/InvoicePreview";
+import { ReceiptPreview } from "../components/ReceiptPreview";
 import { Alert } from "../components/ui/Alert";
 import { Button } from "../components/ui/Button";
 import { InputField, TextAreaField } from "../components/ui/FormField";
@@ -58,7 +59,11 @@ export function InvoiceViewPage() {
     setBusyAction("pdf");
     setError(null);
     try {
-      await downloadInvoicePdf(invoice.id, invoice.invoiceNumber);
+      await downloadInvoicePdf(
+        invoice.id,
+        invoice.invoiceNumber,
+        invoice.billingMode
+      );
     } catch (err) {
       setError(extractApiError(err).message);
     } finally {
@@ -149,10 +154,16 @@ export function InvoiceViewPage() {
           </Link>
           <div>
             <h1 className="text-lg font-bold text-emerald-950">
-              {invoice.invoiceNumber ?? "Draft Invoice"}
+              {invoice.invoiceNumber ??
+                (invoice.billingMode === "WITH_GST"
+                  ? "Draft Invoice"
+                  : "Draft Receipt")}
             </h1>
             <p className="text-xs text-emerald-700">
-              {invoice.businessName} • Status: {invoice.status}
+              {invoice.billingMode === "WITH_GST"
+                ? `With GST • ${invoice.businessName}`
+                : "Without GST (Normal Receipt)"}{" "}
+              • Status: {invoice.status}
             </p>
           </div>
         </div>
@@ -226,7 +237,11 @@ export function InvoiceViewPage() {
         </div>
       )}
 
-      <InvoicePreview invoice={invoice} />
+      {invoice.billingMode === "WITHOUT_GST" ? (
+        <ReceiptPreview invoice={invoice} />
+      ) : (
+        <InvoicePreview invoice={invoice} />
+      )}
 
       {/* Finalize Modal */}
       <Modal

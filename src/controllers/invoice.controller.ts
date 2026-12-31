@@ -30,10 +30,11 @@ export async function createInvoiceController(req: Request, res: Response) {
   const ownerId = getAuthenticatedUserId(req);
   const dto = req.body as CreateInvoiceDto;
   const invoice = await invoiceService.createInvoice(ownerId, dto);
+  const noun = invoice.billingMode === "WITH_GST" ? "Invoice" : "Receipt";
   const message =
     invoice.status === "FINALIZED"
-      ? "Invoice finalized successfully"
-      : "Draft invoice saved successfully";
+      ? `${noun} finalized successfully`
+      : `Draft ${noun.toLowerCase()} saved successfully`;
   return sendSuccess(res, invoice, 201, message);
 }
 
@@ -42,7 +43,8 @@ export async function updateInvoiceController(req: Request, res: Response) {
   const { id } = idParamSchema.parse(req.params);
   const dto = req.body as UpdateInvoiceDto;
   const invoice = await invoiceService.updateDraftInvoice(ownerId, id, dto);
-  return sendSuccess(res, invoice, 200, "Draft invoice updated successfully");
+  const noun = invoice.billingMode === "WITH_GST" ? "invoice" : "receipt";
+  return sendSuccess(res, invoice, 200, `Draft ${noun} updated successfully`);
 }
 
 export async function finalizeInvoiceController(req: Request, res: Response) {
@@ -50,7 +52,8 @@ export async function finalizeInvoiceController(req: Request, res: Response) {
   const { id } = idParamSchema.parse(req.params);
   const dto = (req.body ?? {}) as FinalizeInvoiceDto;
   const invoice = await invoiceService.finalizeInvoice(ownerId, id, dto);
-  return sendSuccess(res, invoice, 200, "Invoice finalized successfully");
+  const noun = invoice.billingMode === "WITH_GST" ? "Invoice" : "Receipt";
+  return sendSuccess(res, invoice, 200, `${noun} finalized successfully`);
 }
 
 export async function cancelInvoiceController(req: Request, res: Response) {
@@ -58,14 +61,15 @@ export async function cancelInvoiceController(req: Request, res: Response) {
   const { id } = idParamSchema.parse(req.params);
   const dto = (req.body ?? {}) as CancelInvoiceDto;
   const invoice = await invoiceService.cancelInvoice(ownerId, id, dto);
-  return sendSuccess(res, invoice, 200, "Invoice cancelled successfully");
+  const noun = invoice.billingMode === "WITH_GST" ? "Invoice" : "Receipt";
+  return sendSuccess(res, invoice, 200, `${noun} cancelled successfully`);
 }
 
 export async function deleteInvoiceController(req: Request, res: Response) {
   const ownerId = getAuthenticatedUserId(req);
   const { id } = idParamSchema.parse(req.params);
   await invoiceService.deleteDraftInvoice(ownerId, id);
-  return sendSuccess(res, null, 200, "Draft invoice deleted successfully");
+  return sendSuccess(res, null, 200, "Draft record deleted successfully");
 }
 
 export async function downloadInvoicePdfController(
@@ -77,12 +81,15 @@ export async function downloadInvoicePdfController(
   const invoice = await invoiceService.getInvoiceById(ownerId, id);
   const buffer = await generateInvoicePdfBuffer(invoice);
 
-  const safeNumber = (invoice.invoiceNumber || `draft-${invoice.id}`)
-    .replace(/[^a-zA-Z0-9_-]/g, "_");
+  const prefix = invoice.billingMode === "WITH_GST" ? "invoice" : "receipt";
+  const safeNumber = (invoice.invoiceNumber || `draft-${invoice.id}`).replace(
+    /[^a-zA-Z0-9_-]/g,
+    "_"
+  );
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader(
     "Content-Disposition",
-    `attachment; filename="invoice-${safeNumber}.pdf"`
+    `attachment; filename="${prefix}-${safeNumber}.pdf"`
   );
   res.setHeader("Content-Length", String(buffer.length));
   res.status(200).send(buffer);
